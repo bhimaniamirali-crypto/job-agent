@@ -1,0 +1,6 @@
+streamlit[auth]
+openai
+anthropic
+tavily-python
+pypdf
+requests
