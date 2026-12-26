@@ -3,7 +3,11 @@ import hashlib
 import html
 import re
 import secrets
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+from threading import Lock
 from urllib.parse import urlencode, urlparse
 
 import anthropic
@@ -11,6 +15,8 @@ import openai
 import requests
 import streamlit as st
 from pypdf import PdfReader
+from sqlalchemy import create_engine, text
+from sqlalchemy.exc import SQLAlchemyError
 from tavily import TavilyClient
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1"
@@ -35,6 +41,7 @@ LOCATIONS = [
     "Berlin", "Paris", "Amsterdam", "Dubai", "Singapore", "Sydney",
     "Bengaluru", "Mumbai",
 ]
+DAILY_SEARCHES = 5  # Per Google account.
 LEVELS = ["Any level", "Entry", "Senior", "Executive"]
 
 st.set_page_config(page_title="Job Agent", page_icon="💼")
@@ -211,6 +218,86 @@ with st.sidebar:
     model = st.selectbox("Model", models, placeholder="Connect an account first")
 
 
+# ---------- Daily limit ----------
+@st.cache_resource
+def usage():
+    # Shared by all sessions, and kept in memory: it resets if the app restarts.
+    return {"lock": Lock(), "day": None, "counts": Counter()}
+
+
+def searches_left(user_id, use_one=False):
+    """Returns the searches left today, or -1 if use_one is set and none were left."""
+    data, today = usage(), datetime.now(timezone.utc).date()
+    with data["lock"]:
+        if data["day"] != today:
+            data["day"] = today
+            data["counts"].clear()
+        left = DAILY_SEARCHES - data["counts"][user_id]
+        if use_one:
+            if left <= 0:
+                return -1
+            data["counts"][user_id] += 1
+            left -= 1
+        return left
+
+
+# ---------- Saved jobs ----------
+@st.cache_resource(show_spinner=False)
+def database():
+    """Returns the saved-jobs database, or None if the hosted app has none set up."""
+    url = st.secrets.get("DATABASE_URL")
+    if not url:
+        if not st.secrets["auth"]["redirect_uri"].startswith("http://localhost"):
+            return None  # Hosted files can be wiped, so don't pretend to save there.
+        url = f"sqlite:///{Path(__file__).with_name('saved_jobs.db')}"
+    url = re.sub(r"^postgres(ql)?://", "postgresql+psycopg://", url)
+    # Connection poolers, such as Supabase's, don't support prepared statements.
+    options = {"prepare_threshold": None} if url.startswith("postgresql") else {}
+    engine = create_engine(url, pool_pre_ping=True, connect_args=options)
+    with engine.begin() as db:
+        db.execute(text("""CREATE TABLE IF NOT EXISTS saved_jobs (
+            user_id TEXT NOT NULL, url TEXT NOT NULL, title TEXT NOT NULL,
+            saved_at TEXT NOT NULL, PRIMARY KEY (user_id, url))"""))
+    return engine
+
+
+def load_saved(user_id):
+    """Returns {url: job}, newest first, or None if saving is unavailable."""
+    try:
+        engine = database()
+        if engine is None:
+            return None
+        with engine.connect() as db:
+            rows = db.execute(text("SELECT url, title FROM saved_jobs WHERE user_id = :user "
+                                   "ORDER BY saved_at DESC"), {"user": user_id})
+            return {row.url: {"title": row.title} for row in rows}
+    except SQLAlchemyError as e:
+        print(f"Saved jobs failed: {type(e).__name__}", flush=True)
+        return None
+
+
+def change_saved(sql, message, **values):
+    try:
+        with database().begin() as db:
+            db.execute(text(sql), values)
+        st.toast(message)
+    except SQLAlchemyError as e:
+        print(f"Saved jobs failed: {type(e).__name__}", flush=True)
+        st.toast("Could not update your saved jobs. Please try again.", icon="⚠️")
+
+
+def save_job(user_id, url, title):
+    change_saved("INSERT INTO saved_jobs (user_id, url, title, saved_at) "
+                 "VALUES (:user, :url, :title, :now) ON CONFLICT DO NOTHING",
+                 "Job saved", user=user_id, url=url, title=title,
+                 now=datetime.now(timezone.utc).isoformat())
+
+
+def remove_job(user_id, url):
+    change_saved("DELETE FROM saved_jobs WHERE user_id = :user AND url = :url",
+                 "Job removed", user=user_id, url=url)
+
+
 # ---------- Job search ----------
 def find_jobs(tavily, queries):
     """Searches LinkedIn's public job pages and the wider web. Returns {url: title, content}."""
@@ -244,9 +331,10 @@ def is_linkedin(url):
     return host == "linkedin.com" or host.endswith(".linkedin.com")
 
 
-def show_jobs(jobs):
+def show_jobs(jobs, saved, tab, empty="No jobs found here this time. Try broader "
+                                     "roles or locations."):
     if not jobs:
-        st.info("No jobs found here this time. Try broader roles or locations.")
+        st.info(empty)
     for url, job in jobs.items():
         title = re.sub(r"\s*\|\s*LinkedIn.*$", "", job["title"])
         title = re.sub(r"([\\`*_\[\]<>#$:~|])", r"\\\1", title)  # Show as plain text.
@@ -256,6 +344,14 @@ def show_jobs(jobs):
             left.markdown(f"**{title}**")
             left.caption(site)
             right.link_button("View job", url, width="stretch")
+            if saved is None:
+                continue
+            if url in saved:
+                right.button("Remove", key=f"{tab}-{url}", icon="🗑️", width="stretch",
+                             on_click=remove_job, args=(st.user.sub, url))
+            else:
+                right.button("Save", key=f"{tab}-{url}", icon="🔖", width="stretch",
+                             on_click=save_job, args=(st.user.sub, url, job["title"]))
 
 
 with st.container(border=True):
@@ -282,10 +378,10 @@ if st.button("Find jobs", type="primary", icon="🚀", width="stretch"):
         st.warning("Please connect an AI model in the sidebar.")
         st.stop()
 
-    # Limits casual overuse; refreshing the page resets it.
-    st.session_state.runs = st.session_state.get("runs", 0) + 1
-    if st.session_state.runs > 5:
-        st.error("Session limit reached.")
+    limit_message = (f"You have used all {DAILY_SEARCHES} searches for today. "
+                     "The limit resets at midnight UTC.")
+    if searches_left(st.user.sub) <= 0:
+        st.error(limit_message)
         st.stop()
 
     st.session_state.pop("result", None)
@@ -322,6 +418,11 @@ Return one search per line and nothing else.
 
 {candidate}""")
             queries = [q.strip() for q in plan.splitlines() if q.strip()][:5]
+
+            # Counted here, so a failed AI request doesn't use up a search.
+            if searches_left(st.user.sub, use_one=True) < 0:
+                st.error(limit_message)
+                st.stop()
 
             st.write("Searching LinkedIn and the web")
             jobs = find_jobs(tavily, queries)
@@ -367,21 +468,39 @@ LISTINGS:
         print(f"Run failed: {type(e).__name__}", flush=True)
         st.error("Something went wrong. Try another model or wait a minute.")
 
+st.caption(f"Searches left today: {searches_left(st.user.sub)} of {DAILY_SEARCHES}")
+
+saved = load_saved(st.user.sub)
 if "jobs" in st.session_state:
     jobs = st.session_state.jobs
     linkedin = {u: j for u, j in jobs.items() if is_linkedin(u)}
     others = {u: j for u, j in jobs.items() if not is_linkedin(u)}
-    best_tab, linkedin_tab, other_tab = st.tabs([
-        "🏆 Best matches", f"💼 LinkedIn ({len(linkedin)})", f"🌐 Other sites ({len(others)})",
+    best_tab, linkedin_tab, other_tab, saved_tab = st.tabs([
+        "🏆 Best matches", f"💼 LinkedIn ({len(linkedin)})",
+        f"🌐 Other sites ({len(others)})", "🔖 Saved jobs",
     ])
     with best_tab:
         if "result" in st.session_state:
-            st.markdown(st.session_state.result)
-            st.download_button("Download", st.session_state.result, "jobs.md")
+            result = st.session_state.result
+            st.markdown(result)
+            st.download_button("Download", result, "jobs.md")
+            best = {u: j for u, j in jobs.items() if u in result}
+            if best:
+                st.subheader("Save your matches")
+                show_jobs(best, saved, "best")
         else:
             st.info("The AI model could not rank these jobs, but you can still "
                     "browse them in the other tabs.")
     with linkedin_tab:
-        show_jobs(linkedin)
+        show_jobs(linkedin, saved, "linkedin")
     with other_tab:
-        show_jobs(others)
+        show_jobs(others, saved, "other")
+else:
+    saved_tab = st.tabs(["🔖 Saved jobs"])[0]
+
+with saved_tab:
+    if saved is None:
+        st.info("Saving jobs is not available right now.")
+    else:
+        show_jobs(saved, saved, "saved", empty="Jobs you save will appear here, "
+                                               "ready whenever you want to apply.")
