@@ -43,6 +43,7 @@ LOCATIONS = [
 ]
 DAILY_SEARCHES = 5  # Per Google account.
 LEVELS = ["Any level", "Entry", "Senior", "Executive"]
+STATUSES = ["Saved", "Applied", "In progress", "Interview", "Hired", "Not hired"]
 
 st.set_page_config(page_title="Job Agent", page_icon="💼")
 
@@ -242,7 +243,6 @@ def searches_left(user_id, use_one=False):
 
 
 # ---------- Saved jobs ----------
-@st.cache_resource(show_spinner=False)
 def database():
     """Returns the saved-jobs database, or None if the hosted app has none set up."""
     url = st.secrets.get("DATABASE_URL")
@@ -250,14 +250,37 @@ def database():
         if not st.secrets["auth"]["redirect_uri"].startswith("http://localhost"):
             return None  # Hosted files can be wiped, so don't pretend to save there.
         url = f"sqlite:///{Path(__file__).with_name('saved_jobs.db')}"
+    return connect(url)
+
+
+@st.cache_resource(show_spinner=False)
+def connect(url):
+    """Opens the database and creates the table. Cached separately for each address."""
     url = re.sub(r"^postgres(ql)?://", "postgresql+psycopg://", url)
     # Connection poolers, such as Supabase's, don't support prepared statements.
     options = {"prepare_threshold": None} if url.startswith("postgresql") else {}
     engine = create_engine(url, pool_pre_ping=True, connect_args=options)
+    postgres = engine.dialect.name == "postgresql"
+    job_id = "BIGINT GENERATED ALWAYS AS IDENTITY" if postgres else "INTEGER"
+    statuses = ", ".join(f"'{s}'" for s in STATUSES)
     with engine.begin() as db:
-        db.execute(text("""CREATE TABLE IF NOT EXISTS saved_jobs (
-            user_id TEXT NOT NULL, url TEXT NOT NULL, title TEXT NOT NULL,
-            saved_at TEXT NOT NULL, PRIMARY KEY (user_id, url))"""))
+        # user_id is the Google account ID, as sign-in doesn't go through the database.
+        db.execute(text(f"""CREATE TABLE IF NOT EXISTS job_tracker (
+            id {job_id} PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            job_title TEXT NOT NULL,
+            company TEXT,
+            job_source TEXT NOT NULL,
+            job_link TEXT NOT NULL,
+            saved_date DATE NOT NULL DEFAULT CURRENT_DATE,
+            status TEXT NOT NULL DEFAULT 'Saved' CHECK (status IN ({statuses})),
+            applied BOOLEAN GENERATED ALWAYS AS (status <> 'Saved') STORED,
+            archived BOOLEAN NOT NULL DEFAULT FALSE,
+            UNIQUE (user_id, job_link))"""))
+        if postgres:
+            # With no policies, this blocks Supabase's public API. The app connects as
+            # the table's owner, so it still has access and must filter by user_id.
+            db.execute(text("ALTER TABLE job_tracker ENABLE ROW LEVEL SECURITY"))
     return engine
 
 
@@ -268,9 +291,11 @@ def load_saved(user_id):
         if engine is None:
             return None
         with engine.connect() as db:
-            rows = db.execute(text("SELECT url, title FROM saved_jobs WHERE user_id = :user "
-                                   "ORDER BY saved_at DESC"), {"user": user_id})
-            return {row.url: {"title": row.title} for row in rows}
+            rows = db.execute(text("SELECT * FROM job_tracker WHERE user_id = :user "
+                                   "ORDER BY id DESC"), {"user": user_id})
+            return {row.job_link: {"title": row.job_title, "company": row.company,
+                                   "saved_date": str(row.saved_date), "status": row.status,
+                                   "archived": bool(row.archived)} for row in rows}
     except SQLAlchemyError as e:
         print(f"Saved jobs failed: {type(e).__name__}", flush=True)
         return None
@@ -287,14 +312,36 @@ def change_saved(sql, message, **values):
 
 
 def save_job(user_id, url, title):
-    change_saved("INSERT INTO saved_jobs (user_id, url, title, saved_at) "
-                 "VALUES (:user, :url, :title, :now) ON CONFLICT DO NOTHING",
-                 "Job saved", user=user_id, url=url, title=title,
-                 now=datetime.now(timezone.utc).isoformat())
+    title, company = clean_title(title), None
+    # LinkedIn titles look like "Data Analyst at Acme — Toronto" or
+    # "Acme hiring Data Analyst in Toronto".
+    if is_linkedin(url):
+        if match := re.match(r"(.+) at (.+?) — (.+)", title):
+            role, company, place = match.groups()
+            title = f"{role} — {place}"
+        elif match := re.match(r"(.+?) hiring (.+)", title):
+            company, title = match.groups()
+    change_saved("INSERT INTO job_tracker (user_id, job_title, company, job_source, job_link) "
+                 "VALUES (:user, :title, :company, :source, :url) ON CONFLICT DO NOTHING",
+                 "Job saved", user=user_id, title=title, company=company,
+                 source=site_name(url), url=url)
+
+
+def set_status(user_id, url, widget):
+    change_saved("UPDATE job_tracker SET status = :status "
+                 "WHERE user_id = :user AND job_link = :url",
+                 "Status updated", user=user_id, url=url, status=st.session_state[widget])
+
+
+def set_archived(user_id, url, archived):
+    change_saved("UPDATE job_tracker SET archived = :archived "
+                 "WHERE user_id = :user AND job_link = :url",
+                 "Job archived" if archived else "Job restored",
+                 user=user_id, url=url, archived=archived)
 
 
 def remove_job(user_id, url):
-    change_saved("DELETE FROM saved_jobs WHERE user_id = :user AND url = :url",
+    change_saved("DELETE FROM job_tracker WHERE user_id = :user AND job_link = :url",
                  "Job removed", user=user_id, url=url)
 
 
@@ -331,18 +378,26 @@ def is_linkedin(url):
     return host == "linkedin.com" or host.endswith(".linkedin.com")
 
 
-def show_jobs(jobs, saved, tab, empty="No jobs found here this time. Try broader "
-                                     "roles or locations."):
+def site_name(url):
+    return "LinkedIn" if is_linkedin(url) else (urlparse(url).hostname or "site")
+
+
+def clean_title(title):
+    return re.sub(r"\s*\|\s*LinkedIn.*$", "", title)
+
+
+def plain(value):
+    return re.sub(r"([\\`*_\[\]<>#$:~|])", r"\\\1", value)  # Show as plain text.
+
+
+def show_jobs(jobs, saved, tab):
     if not jobs:
-        st.info(empty)
+        st.info("No jobs found here this time. Try broader roles or locations.")
     for url, job in jobs.items():
-        title = re.sub(r"\s*\|\s*LinkedIn.*$", "", job["title"])
-        title = re.sub(r"([\\`*_\[\]<>#$:~|])", r"\\\1", title)  # Show as plain text.
-        site = "LinkedIn" if is_linkedin(url) else (urlparse(url).hostname or "site")
         with st.container(border=True):
             left, right = st.columns([3, 1], vertical_alignment="center")
-            left.markdown(f"**{title}**")
-            left.caption(site)
+            left.markdown(f"**{plain(clean_title(job['title']))}**")
+            left.caption(site_name(url))
             right.link_button("View job", url, width="stretch")
             if saved is None:
                 continue
@@ -352,6 +407,32 @@ def show_jobs(jobs, saved, tab, empty="No jobs found here this time. Try broader
             else:
                 right.button("Save", key=f"{tab}-{url}", icon="🔖", width="stretch",
                              on_click=save_job, args=(st.user.sub, url, job["title"]))
+
+
+def show_tracker(saved):
+    if not saved:
+        st.info("Jobs you save will appear here, ready whenever you want to apply.")
+        return
+    archived = st.toggle("Show archived jobs", key="show_archived")
+    jobs = {u: j for u, j in saved.items() if j["archived"] == archived}
+    if not jobs:
+        st.info("You have no archived jobs." if archived else "All your saved jobs are archived.")
+    for url, job in jobs.items():
+        with st.container(border=True):
+            left, right = st.columns([3, 1], vertical_alignment="center")
+            left.markdown(f"**{plain(job['title'])}**")
+            details = [job["company"], site_name(url), f"Saved {job['saved_date']}"]
+            left.caption(" · ".join(plain(d) for d in details if d))
+            widget = f"status-{url}"
+            st.session_state[widget] = job["status"]  # Always show what the database holds.
+            left.selectbox("Status", STATUSES, key=widget,
+                           on_change=set_status, args=(st.user.sub, url, widget))
+            right.link_button("View job", url, width="stretch")
+            right.button("Restore" if archived else "Archive", key=f"archive-{url}",
+                         icon="📦", width="stretch", on_click=set_archived,
+                         args=(st.user.sub, url, not archived))
+            right.button("Remove", key=f"saved-{url}", icon="🗑️", width="stretch",
+                         on_click=remove_job, args=(st.user.sub, url))
 
 
 with st.container(border=True):
@@ -502,5 +583,4 @@ with saved_tab:
     if saved is None:
         st.info("Saving jobs is not available right now.")
     else:
-        show_jobs(saved, saved, "saved", empty="Jobs you save will appear here, "
-                                               "ready whenever you want to apply.")
+        show_tracker(saved)

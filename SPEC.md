@@ -82,7 +82,10 @@ User keys are held in memory for the session and are never written to the databa
 ### 3.6 Saved jobs
 
 - Each user sees only their own saved jobs, newest first.
-- A saved job stores the title, link and time saved. It does not store the ranking or pitch.
+- A saved job stores the title, company, source, link and date saved. The company is filled in
+  only when a LinkedIn title names it. The ranking and pitch are not stored.
+- Each job has a status: Saved, Applied, In progress, Interview, Hired or Not hired.
+- Jobs can be archived, which hides them from the main list, and restored later.
 - If the hosted app has no database, saving is turned off and the app says so.
 
 ### 3.7 Daily limit
@@ -115,14 +118,23 @@ Streamlit app (app.py)
 
 ### Data model
 
-Table `saved_jobs`, created automatically. Primary key: (`user_id`, `url`).
+Table `job_tracker`, created automatically. Each user can save a link once.
 
 | Column | Type | Contents |
 |---|---|---|
+| `id` | BIGINT | Primary key |
 | `user_id` | TEXT | Google account ID |
-| `url` | TEXT | Job link |
-| `title` | TEXT | Job title as found |
-| `saved_at` | TEXT | UTC time, ISO 8601 |
+| `job_title` | TEXT | Job title as found |
+| `company` | TEXT | Company, if known |
+| `job_source` | TEXT | LinkedIn or the site's address |
+| `job_link` | TEXT | Job link |
+| `saved_date` | DATE | Date saved |
+| `status` | TEXT | One of the six statuses |
+| `applied` | BOOLEAN | Worked out by the database: true for any status except Saved |
+| `archived` | BOOLEAN | Hidden from the main list |
+
+On Postgres, row level security is on with no policies. This blocks Supabase's public API; the
+app connects as the table's owner and filters every query by `user_id`.
 
 ## 5. Configuration
 
@@ -200,4 +212,4 @@ Pushing to the `main` branch updates the hosted app.
 2. Store daily counts in the database so restarts don't reset them.
 3. Add a cap on total daily searches across all users.
 4. Add a dedicated jobs API for wider coverage.
-5. Save the fit notes and pitch with each job, and let users mark jobs as applied.
+5. Save the fit notes and pitch with each job.
