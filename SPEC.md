@@ -60,6 +60,7 @@ User keys are held in memory for the session and are never written to the databa
 | Target roles | Yes | Choose several, or type new ones |
 | Locations | Yes | Choose several, or type new ones; includes Remote, Hybrid and On-site |
 | Level | Yes | Any level (default), Entry, Senior or Executive |
+| Date posted | Yes | This week (past 7 days), This month (default) or a custom range |
 | Skills | No | Free text with no app limit; the AI model's own limit still applies |
 | Resume | No | PDF with selectable text; the first 12,000 characters are used |
 
@@ -67,7 +68,8 @@ User keys are held in memory for the session and are never written to the databa
 
 1. **Plan:** the model writes 3 to 5 search queries. It is told to leave out personal details.
 2. **Find:** each query runs twice through Tavily, once for LinkedIn only and once for all
-   other sites. Each search returns up to 5 results from the past month.
+   other sites. Each search returns up to 5 results dated within the chosen
+   range. Pages with no known date are left out.
 3. **Filter:** only LinkedIn job pages (`/jobs/view/`) are kept, and duplicates are removed.
 4. **Rank:** the model picks up to 8 jobs. Each gets a title, link, fit score out of 10,
    reasons, gaps and a 3-sentence pitch. Without skills or a resume, scoring uses only role,
@@ -85,6 +87,7 @@ User keys are held in memory for the session and are never written to the databa
 - A saved job stores the title, company, source, link and date saved. The company is filled in
   only when a LinkedIn title names it. The ranking and pitch are not stored.
 - Each job has a status: Saved, Applied, In progress, Interview, Hired or Not hired.
+- The tab shows the number of saved jobs, not counting archived ones.
 - Jobs can be archived, which hides them from the main list, and restored later.
 - If the hosted app has no database, saving is turned off and the app says so.
 
@@ -104,7 +107,7 @@ Streamlit app (app.py)
   ├── Google ................ sign-in
   ├── OpenRouter / Claude / OpenAI ... query planning and ranking
   ├── Tavily ................ job search (LinkedIn pages and the wider web)
-  └── Postgres .............. saved jobs (SQLite when run locally)
+  └── Postgres (Supabase) ... saved jobs (local runs use SQLite if DATABASE_URL isn't set)
 ```
 
 | Part | Technology |
@@ -145,7 +148,7 @@ Secrets live in `.streamlit/secrets.toml` locally, which Git ignores, and in
 |---|---|---|
 | `OPENROUTER_API_KEY` | Top level | Free models |
 | `TAVILY_API_KEY` | Top level | Job search |
-| `DATABASE_URL` | Top level | Saved jobs; needed only on the hosted app |
+| `DATABASE_URL` | Top level | Saved jobs; required on the hosted app, optional locally |
 | `redirect_uri` | `[auth]` | App address followed by `/oauth2callback` |
 | `cookie_secret` | `[auth]` | Long random value that signs the login cookie |
 | `client_id`, `client_secret` | `[auth]` | Google OAuth client |
@@ -184,7 +187,7 @@ Pushing to the `main` branch updates the hosted app.
 | Rate limit reached | A suggestion to wait or try another model |
 | Account out of credit | A suggestion to add credit or choose a free model |
 | Scanned PDF with no text | A message that no text was found |
-| No jobs found | A suggestion to broaden the roles or locations |
+| No jobs found | A suggestion to broaden the roles, locations or dates |
 | Daily limit reached | A message saying when the limit resets |
 | Database unavailable | Saving is turned off; search still works |
 
@@ -192,6 +195,7 @@ Pushing to the `main` branch updates the hosted app.
 
 - Free models share one rate limit across all visitors and can be unavailable at busy times.
 - One job search uses 6 to 10 Tavily searches, and there is no cap on total usage across users.
+- Dates are the publish dates Tavily detects, which may differ from the date a job was posted.
 - Results depend on what Tavily has indexed. Some jobs may be missing or already closed.
 - Fit scores and pitches are AI-generated and may be wrong, so users should check them.
 - Daily counts are held in memory, so a restart resets them.
@@ -202,6 +206,8 @@ Pushing to the `main` branch updates the hosted app.
 - [ ] A search with a free model returns ranked jobs with working links.
 - [ ] A search works with only a role and a location filled in.
 - [ ] LinkedIn jobs appear in their own tab.
+- [ ] Each date option returns only jobs dated within that range.
+- [ ] The Saved jobs count changes when a job is saved, archived or removed.
 - [ ] A saved job is still there after signing out and back in, and other users can't see it.
 - [ ] A sixth search on the same day is blocked.
 - [ ] Connecting OpenRouter makes its full model list available.

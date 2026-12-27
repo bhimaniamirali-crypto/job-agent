@@ -5,7 +5,7 @@ import re
 import secrets
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
 from urllib.parse import urlencode, urlparse
@@ -43,6 +43,7 @@ LOCATIONS = [
 ]
 DAILY_SEARCHES = 5  # Per Google account.
 LEVELS = ["Any level", "Entry", "Senior", "Executive"]
+THIS_WEEK, THIS_MONTH, CUSTOM = "This week", "This month", "Custom range"
 STATUSES = ["Saved", "Applied", "In progress", "Interview", "Hired", "Not hired"]
 
 st.set_page_config(page_title="Job Agent", page_icon="💼")
@@ -346,12 +347,15 @@ def remove_job(user_id, url):
 
 
 # ---------- Job search ----------
-def find_jobs(tavily, queries):
-    """Searches LinkedIn's public job pages and the wider web. Returns {url: title, content}."""
+def find_jobs(tavily, queries, dates):
+    """Searches LinkedIn's public job pages and the wider web. Returns {url: title, content}.
+
+    dates holds Tavily's date options. Pages without a known date are left out."""
     def search(task):
         query, site = task
         try:
-            return tavily.search(query[:350], max_results=5, time_range="month", **site)["results"]
+            return tavily.search(query[:350], max_results=5,
+                                 filter_by_published_date=True, **dates, **site)["results"]
         except Exception as e:
             return e
 
@@ -392,7 +396,7 @@ def plain(value):
 
 def show_jobs(jobs, saved, tab):
     if not jobs:
-        st.info("No jobs found here this time. Try broader roles or locations.")
+        st.info("No jobs found here this time. Try broader roles, locations or dates.")
     for url, job in jobs.items():
         with st.container(border=True):
             left, right = st.columns([3, 1], vertical_alignment="center")
@@ -443,6 +447,13 @@ with st.container(border=True):
     locations = right.multiselect("Locations", LOCATIONS, accept_new_options=True,
                                   placeholder="Choose or type your own")
     level = st.segmented_control("Level", LEVELS, default=LEVELS[0], required=True)
+    period = st.segmented_control(
+        "Date posted", [THIS_WEEK, THIS_MONTH, CUSTOM], default=THIS_MONTH, required=True,
+        help="This week covers the past 7 days, and this month covers the past month.")
+    if period == CUSTOM:
+        today = datetime.now(timezone.utc).date()
+        custom_dates = st.date_input("From and to", (today - timedelta(days=14), today),
+                                     max_value=today)
 
 with st.container(border=True):
     st.subheader("🌟 Tell us about yourself")
@@ -455,6 +466,13 @@ if st.button("Find jobs", type="primary", icon="🚀", width="stretch"):
     if not (roles and locations):
         st.warning("Please choose at least one role and one location.")
         st.stop()
+    if period == CUSTOM:
+        if len(custom_dates) != 2:
+            st.warning("Please choose both a start date and an end date.")
+            st.stop()
+        dates = {"start_date": str(custom_dates[0]), "end_date": str(custom_dates[1])}
+    else:
+        dates = {"time_range": "week" if period == THIS_WEEK else "month"}
     if not (key and model):
         st.warning("Please connect an AI model in the sidebar.")
         st.stop()
@@ -467,6 +485,7 @@ if st.button("Find jobs", type="primary", icon="🚀", width="stretch"):
 
     st.session_state.pop("result", None)
     st.session_state.pop("jobs", None)
+    st.session_state.pop("result_tabs", None)  # Open the new matches first.
     try:
         cv = ""
         if resume:
@@ -506,9 +525,9 @@ Return one search per line and nothing else.
                 st.stop()
 
             st.write("Searching LinkedIn and the web")
-            jobs = find_jobs(tavily, queries)
+            jobs = find_jobs(tavily, queries, dates)
             if not jobs:
-                st.error("No jobs found. Try broader roles or locations.")
+                st.error("No jobs found. Try broader roles, locations or dates.")
                 st.stop()
 
             # Saved before ranking, so the jobs still show if the AI model fails.
@@ -552,14 +571,20 @@ LISTINGS:
 st.caption(f"Searches left today: {searches_left(st.user.sub)} of {DAILY_SEARCHES}")
 
 saved = load_saved(st.user.sub)
+saved_label = "🔖 Saved jobs"
+if saved is not None:
+    saved_label += f" ({sum(not j['archived'] for j in saved.values())})"
 if "jobs" in st.session_state:
     jobs = st.session_state.jobs
     linkedin = {u: j for u, j in jobs.items() if is_linkedin(u)}
     others = {u: j for u, j in jobs.items() if not is_linkedin(u)}
+    # A new count renames the Saved jobs tab, which would reset the open tab, so set it again.
+    if open_tab := st.session_state.get("result_tabs"):
+        st.session_state.result_tabs = saved_label if open_tab.startswith("🔖") else open_tab
     best_tab, linkedin_tab, other_tab, saved_tab = st.tabs([
         "🏆 Best matches", f"💼 LinkedIn ({len(linkedin)})",
-        f"🌐 Other sites ({len(others)})", "🔖 Saved jobs",
-    ])
+        f"🌐 Other sites ({len(others)})", saved_label,
+    ], key="result_tabs", on_change="rerun")
     with best_tab:
         if "result" in st.session_state:
             result = st.session_state.result
@@ -577,7 +602,7 @@ if "jobs" in st.session_state:
     with other_tab:
         show_jobs(others, saved, "other")
 else:
-    saved_tab = st.tabs(["🔖 Saved jobs"])[0]
+    saved_tab = st.tabs([saved_label])[0]
 
 with saved_tab:
     if saved is None:
