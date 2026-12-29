@@ -45,6 +45,27 @@ DAILY_SEARCHES = 5  # Per Google account.
 LEVELS = ["Any level", "Entry", "Senior", "Executive"]
 THIS_WEEK, THIS_MONTH, CUSTOM = "This week", "This month", "Custom range"
 STATUSES = ["Saved", "Applied", "In progress", "Interview", "Hired", "Not hired"]
+# Sites that repost jobs. Left out when the user turns aggregators off.
+AGGREGATORS = """
+    9am.works adzuna.ca adzuna.co.uk adzuna.com applyre.com bayt.com bebee.com
+    beforeborders.com builtin.com careerbuilder.com careerjet.com careersincreative.com
+    cv-library.co.uk dice.com echojobs.io eluta.ca facebook.com flexjobs.com foundit.in
+    glassdoor.ca glassdoor.co.in glassdoor.co.uk glassdoor.com grabjobs.co haystackapp.io
+    himalayas.app indeed.com instagram.com jobgether.com jobicy.com jobilize.com
+    jobillico.com jobleads.com jobrapido.com jobright.ai jobstreet.com jooble.org jora.com
+    learn4good.com lensa.com mediabistro.com monster.ca monster.co.uk monster.com naukri.com
+    nodesk.co realanalystjobs.com recruit.net reed.co.uk remjobs.works remote.co
+    remotenex.us remoteok.com remoterocketship.com remotive.com seek.com.au shecodes.io
+    shine.com simplyhired.com snagajob.com talent.com tealhq.com theantijobboard.com
+    theladders.com themuse.com totaljobs.com trabajo.org wellfound.com weworkremotely.com
+    wfh.team whatjobs.com workingnomads.com workopolis.com ziprecruiter.com
+""".split()
+# Hiring systems where employers post directly. Preferred when aggregators are off.
+EMPLOYER_SITES = """
+    ashbyhq.com bamboohr.com breezy.hr greenhouse.io icims.com jobvite.com lever.co
+    myworkdayjobs.com oraclecloud.com recruitee.com rippling.com smartrecruiters.com
+    successfactors.com taleo.net teamtailor.com ultipro.com workable.com
+""".split()
 
 st.set_page_config(page_title="Job Agent", page_icon="💼")
 
@@ -347,7 +368,7 @@ def remove_job(user_id, url):
 
 
 # ---------- Job search ----------
-def find_jobs(tavily, queries, dates):
+def find_jobs(tavily, queries, dates, aggregators=True):
     """Searches LinkedIn's public job pages and the wider web. Returns {url: title, content}.
 
     dates holds Tavily's date options. Pages without a known date are left out."""
@@ -359,7 +380,11 @@ def find_jobs(tavily, queries, dates):
         except Exception as e:
             return e
 
-    sites = ({"include_domains": ["linkedin.com"]}, {"exclude_domains": ["linkedin.com"]})
+    web = {"exclude_domains": ["linkedin.com"]}
+    if not aggregators:
+        web = {"exclude_domains": ["linkedin.com", *AGGREGATORS],
+               "include_domains": EMPLOYER_SITES, "include_domains_mode": "prefer"}
+    sites = ({"include_domains": ["linkedin.com"]}, web)
     with ThreadPoolExecutor(5) as pool:
         batches = list(pool.map(search, [(q, site) for q in queries for site in sites]))
 
@@ -454,6 +479,10 @@ with st.container(border=True):
         today = datetime.now(timezone.utc).date()
         custom_dates = st.date_input("From and to", (today - timedelta(days=14), today),
                                      max_value=today)
+    aggregators = st.toggle(
+        "Include job aggregators", value=True,
+        help="Aggregators, such as Indeed and Glassdoor, repost jobs from other sites. Turn "
+             "this off to focus on employers' own job pages. LinkedIn is always included.")
 
 with st.container(border=True):
     st.subheader("🌟 Tell us about yourself")
@@ -525,7 +554,7 @@ Return one search per line and nothing else.
                 st.stop()
 
             st.write("Searching LinkedIn and the web")
-            jobs = find_jobs(tavily, queries, dates)
+            jobs = find_jobs(tavily, queries, dates, aggregators)
             if not jobs:
                 st.error("No jobs found. Try broader roles, locations or dates.")
                 st.stop()

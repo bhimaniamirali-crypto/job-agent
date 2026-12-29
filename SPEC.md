@@ -61,6 +61,7 @@ User keys are held in memory for the session and are never written to the databa
 | Locations | Yes | Choose several, or type new ones; includes Remote, Hybrid and On-site |
 | Level | Yes | Any level (default), Entry, Senior or Executive |
 | Date posted | Yes | This week (past 7 days), This month (default) or a custom range |
+| Include job aggregators | Yes | On by default. Off focuses on employers' own job pages |
 | Skills | No | Free text with no app limit; the AI model's own limit still applies |
 | Resume | No | PDF with selectable text; the first 12,000 characters are used |
 
@@ -70,6 +71,9 @@ User keys are held in memory for the session and are never written to the databa
 2. **Find:** each query runs twice through Tavily, once for LinkedIn only and once for all
    other sites. Each search returns up to 5 results dated within the chosen
    range. Pages with no known date are left out.
+   With aggregators off, the search of other sites blocks a list of known aggregators
+   (`AGGREGATORS`) and prefers hiring systems that employers post on (`EMPLOYER_SITES`).
+   LinkedIn is searched either way.
 3. **Filter:** only LinkedIn job pages (`/jobs/view/`) are kept, and duplicates are removed.
 4. **Rank:** the model picks up to 8 jobs. Each gets a title, link, fit score out of 10,
    reasons, gaps and a 3-sentence pitch. Without skills or a resume, scoring uses only role,
@@ -195,6 +199,7 @@ Pushing to the `main` branch updates the hosted app.
 
 - Free models share one rate limit across all visitors and can be unavailable at busy times.
 - One job search uses 6 to 10 Tavily searches, and there is no cap on total usage across users.
+- New or small aggregators that aren't on the list can still appear with aggregators off.
 - Dates are the publish dates Tavily detects, which may differ from the date a job was posted.
 - Results depend on what Tavily has indexed. Some jobs may be missing or already closed.
 - Fit scores and pitches are AI-generated and may be wrong, so users should check them.
@@ -206,6 +211,7 @@ Pushing to the `main` branch updates the hosted app.
 - [ ] A search with a free model returns ranked jobs with working links.
 - [ ] A search works with only a role and a location filled in.
 - [ ] LinkedIn jobs appear in their own tab.
+- [ ] With aggregators off, no jobs from Indeed or the other listed sites appear.
 - [ ] Each date option returns only jobs dated within that range.
 - [ ] The Saved jobs count changes when a job is saved, archived or removed.
 - [ ] A saved job is still there after signing out and back in, and other users can't see it.
