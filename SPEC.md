@@ -101,6 +101,24 @@ User keys are held in memory for the session and are never written to the databa
 - A search counts when the Tavily search starts, so a failed planning step is not counted.
 - Counts reset at midnight UTC, and also whenever the app restarts.
 
+### 3.8 MCP server
+
+AI assistants that support MCP, such as Claude, can connect to `mcp_server/server.py`. Users sign
+in with Google and see the same saved jobs as in the app.
+
+| Tool | What it does |
+|---|---|
+| `search_jobs` | Searches LinkedIn and the web, with the app's date and aggregator options |
+| `list_saved_jobs` | Lists saved jobs and their status |
+| `save_job` | Saves a job |
+| `update_job_status` | Changes a job's status |
+| `archive_job` | Archives or restores a job |
+| `remove_job` | Permanently removes a job |
+
+- The assistant does the planning and ranking, so the server uses no AI model.
+- Each Google account gets 10 MCP searches a day, separate from the app's limit. Each uses two
+  Tavily searches. Counts are kept in the database and reset at midnight UTC.
+
 ## 4. Architecture
 
 ```
@@ -143,6 +161,11 @@ Table `job_tracker`, created automatically. Each user can save a link once.
 On Postgres, row level security is on with no policies. This blocks Supabase's public API; the
 app connects as the table's owner and filters every query by `user_id`.
 
+The MCP server adds two tables, also closed to Supabase's public API: `mcp_usage` (daily search
+counts) and `mcp_logins` (encrypted login data, so logins survive restarts).
+
+`job_core.py` holds the search and saved-jobs code that the app and the MCP server share.
+
 ## 5. Configuration
 
 Secrets live in `.streamlit/secrets.toml` locally, which Git ignores, and in
@@ -160,6 +183,21 @@ Secrets live in `.streamlit/secrets.toml` locally, which Git ignores, and in
 
 The `redirect_uri` differs between local and hosted use, and each one must also be listed in
 the Google OAuth client.
+
+### MCP server
+
+It is designed for FastMCP Gateway, with entrypoint `mcp_server/server.py:mcp` and requirements
+`mcp_server/requirements.txt`. The Gateway's own authentication must be off, because the server has
+its own Google login. Settings are environment variables:
+
+| Name | Purpose |
+|---|---|
+| `DATABASE_URL`, `TAVILY_API_KEY` | Same values as the app |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Same Google OAuth client as the app |
+| `MCP_BASE_URL` | The server's address, without `/mcp` |
+| `MCP_SECRET` | Long random value that signs and encrypts logins |
+
+The Google OAuth client must also list `MCP_BASE_URL` followed by `/auth/callback`.
 
 ### Run locally
 
@@ -217,6 +255,7 @@ Pushing to the `main` branch updates the hosted app.
 - [ ] A saved job is still there after signing out and back in, and other users can't see it.
 - [ ] A sixth search on the same day is blocked.
 - [ ] Connecting OpenRouter makes its full model list available.
+- [ ] An assistant can connect to the hosted MCP server, sign in and see the user's saved jobs.
 
 ## 10. Possible next steps
 
